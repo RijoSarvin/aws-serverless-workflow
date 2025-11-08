@@ -1,0 +1,167 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Week 7 - Serverless Workflow Automation (SQS -> Lambda -> SNS + CloudWatch Alarm)
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address to subscribe to SNS notifications
+
+Resources:
+  
+  WorkflowQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: ServerlessWorkflowQueueCF
+
+
+  WorkflowTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: ServerlessWorkflowTopicCF
+
+ 
+  WorkflowSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref WorkflowTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  
+  WorkflowLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ServerlessProcessorLambdaRole
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaBasicExecutionAndSnsSqsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+            
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "arn:aws:logs:*:*:*"
+              
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt WorkflowQueue.Arn
+              
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref WorkflowTopic
+
+
+  WorkflowLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ServerlessProcessorLambdaCF
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt WorkflowLambdaRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref WorkflowTopic
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+
+          sns = boto3.client('sns')
+          TOPIC_ARN = os.environ['TOPIC_ARN']
+
+          def lambda_handler(event, context):
+              # event comes from SQS
+              for record in event.get('Records', []):
+                  body = record.get('body', '{}')
+                  try:
+                      msg = json.loads(body)
+                  except Exception:
+                      msg = {"raw_body": body}
+
+                  name = msg.get('name', 'Unknown')
+                  email = msg.get('email', 'N/A')
+
+                  text = f"Lambda processed message for {name}, email: {email}"
+
+                  # publish to SNS
+                  resp = sns.publish(
+                      TopicArn=TOPIC_ARN,
+                      Subject='Lambda Processing Completed',
+                      Message=text
+                  )
+                  print(f"Published message to SNS: {resp.get('MessageId')}")
+
+              return {
+                  "statusCode": 200,
+                  "body": json.dumps("Processing complete")
+              }
+
+  
+  LambdaSqsInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WorkflowLambda
+      Action: lambda:InvokeFunction
+      Principal: sqs.amazonaws.com
+      SourceArn: !GetAtt WorkflowQueue.Arn
+
+ 
+  WorkflowEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt WorkflowQueue.Arn
+      FunctionName: !Ref WorkflowLambda
+      BatchSize: 1
+      Enabled: true
+
+  
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: ServerlessProcessorLambdaErrorAlarm
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref WorkflowLambda
+      Statistic: Sum
+      Period: 300         
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref WorkflowTopic   
+
+Outputs:
+  QueueUrl:
+    Description: URL of SQS Queue
+    Value: !Ref WorkflowQueue
+  TopicArn:
+    Description: SNS Topic ARN
+    Value: !Ref WorkflowTopic
+  LambdaName:
+    Description: Lambda Function Name
+    Value: !Ref WorkflowLambda
+  AlarmName:
+    Description: CloudWatch Alarm Name
+    Value: !Ref LambdaErrorAlarm
+
